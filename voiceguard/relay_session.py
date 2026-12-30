@@ -9,7 +9,23 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
-NUM_TOKEN = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
+NUM_TOKEN = re.compile(
+    r"(?:"
+    r"(?:hk\$|hkd\s*)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(k|thousand|m|million|b|billion)?"
+    r"|(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(k|thousand|m|million|b|billion)?\s*(?:hkd|hong\s+kong\s+dollars?)\b"
+    r"|(?:\$|usd\s*)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(k|thousand|m|million|b|billion)?"
+    r"|(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(k|thousand|m|million|b|billion)?\s*(?:(?:u\.?s\.?\s+)?dollars?|usd|bucks)\b"
+    r")",
+    flags=re.IGNORECASE | re.ASCII,
+)
+
+_MULT_MAP = {
+    "k": 1e3, "thousand": 1e3,
+    "m": 1e6, "million": 1e6,
+    "b": 1e9, "billion": 1e9,
+}
+MAX_SESSION_EVENTS = 500
+MAX_AMOUNT_CAP_SENTINEL = 1e12
 
 URGENCY_PATTERNS = [
     (r"\bimmediately\b|\bright now\b|\basap\b", 0.18, "urgency_pressure"),
@@ -35,27 +51,39 @@ class SessionPolicy:
     allowlist: frozenset[str] = field(default_factory=lambda: DEFAULT_ALLOWLIST)
 
     def __post_init__(self) -> None:
-        if not self.step_up_pin or len(self.step_up_pin) < 4 or not self.step_up_pin.isdigit():
+        if not self.step_up_pin or len(self.step_up_pin) < 4 or not (self.step_up_pin.isascii() and self.step_up_pin.isdigit()):
             raise ValueError("step_up_pin must be at least 4 ASCII digits")
-        if not math.isfinite(self.max_auto_usd) or self.max_auto_usd < 0:
-            raise ValueError("max_auto_usd must be finite and >= 0")
-        if not math.isfinite(self.hard_dual_control_usd) or self.hard_dual_control_usd < self.max_auto_usd:
-            raise ValueError("hard_dual_control_usd must be finite and >= max_auto_usd")
+        if isinstance(self.max_auto_usd, bool) or not isinstance(self.max_auto_usd, (int, float)) or not math.isfinite(float(self.max_auto_usd)) or self.max_auto_usd < 0:
+            raise ValueError("max_auto_usd must be finite non-bool and >= 0")
+        if isinstance(self.hard_dual_control_usd, bool) or not isinstance(self.hard_dual_control_usd, (int, float)) or not math.isfinite(float(self.hard_dual_control_usd)) or self.hard_dual_control_usd < self.max_auto_usd:
+            raise ValueError("hard_dual_control_usd must be finite non-bool and >= max_auto_usd")
+        if isinstance(self.max_dtmf_attempts, bool) or not isinstance(self.max_dtmf_attempts, int) or self.max_dtmf_attempts < 1:
+            raise ValueError("max_dtmf_attempts must be an integer >= 1")
 
 
 def _extract_amount_usd(text: str) -> float | None:
-    # Support prefix ($120,000 / HKD 50,000) and spoken STT postfix (120,000 dollars / 50,000 HKD)
-    m_hkd = re.search(rf"(?:hk\$|hkd\s*)({NUM_TOKEN})|({NUM_TOKEN})\s*(?:hkd|hong kong dollars?)\b", text, flags=re.I)
-    if m_hkd:
-        raw = (m_hkd.group(1) or m_hkd.group(2)).replace(",", "")
-        val = float(raw) / 7.80
-        return round(val, 2) if math.isfinite(val) and val > 0 else None
-    m_usd = re.search(rf"(?:\$|usd\s*)({NUM_TOKEN})|({NUM_TOKEN})\s*(?:dollars?|usd|bucks)\b", text, flags=re.I)
-    if m_usd:
-        raw = (m_usd.group(1) or m_usd.group(2)).replace(",", "")
-        val = float(raw)
-        return val if math.isfinite(val) and val > 0 else None
-    return None
+    """Scan all currency amounts (incl. shorthand k/M/B & decoy values) and return the max USD equivalent."""
+    found: list[float] = []
+    for m in NUM_TOKEN.finditer(text or ""):
+        is_hkd = m.group(1) is not None or m.group(2) is not None
+        raw = m.group(1) or m.group(3) or m.group(5) or m.group(7)
+        suf = (m.group(2) or m.group(4) or m.group(6) or m.group(8) or "").lower()
+        if not raw:
+            continue
+        mult = _MULT_MAP.get(suf, 1.0)
+        try:
+            val = float(raw.replace(",", "")) * mult
+        except OverflowError:
+            found.append(MAX_AMOUNT_CAP_SENTINEL)
+            continue
+        if math.isinf(val) or val > MAX_AMOUNT_CAP_SENTINEL:
+            found.append(MAX_AMOUNT_CAP_SENTINEL)
+            continue
+        if is_hkd:
+            val = round(val / 7.80, 2)
+        if math.isfinite(val) and val > 0:
+            found.append(val)
+    return max(found) if found else None
 
 
 def _extract_beneficiary(text: str) -> str | None:
@@ -87,6 +115,8 @@ class VoiceGuardSession:
         self._audit_log: list[dict[str, Any]] = []
 
     def _record(self, event_type: str, payload: Mapping[str, Any]) -> None:
+        if len(self._audit_log) >= MAX_SESSION_EVENTS:
+            self._audit_log.pop(0)
         self._audit_log.append({
             "ts": round(time.time(), 3),
             "call_sid": self.call_sid,
@@ -115,9 +145,9 @@ class VoiceGuardSession:
             self._add_factor(f"beneficiary_not_allowlisted:{self.beneficiary}", 0.35)
 
         if self.amount_usd > self.policy.hard_dual_control_usd:
-            self._add_factor(f"exceeds_dual_control_cap:${self.amount_usd:,.0f}", 0.30)
+            self._add_factor("exceeds_dual_control_cap", 0.30)
         elif self.amount_usd > self.policy.max_auto_usd:
-            self._add_factor(f"exceeds_auto_cap:${self.amount_usd:,.0f}", 0.14)
+            self._add_factor("exceeds_auto_cap", 0.14)
 
         if any(k in lower for k in ("new account", "changed bank", "cayman", "offshore")):
             self._add_factor("bank_change_anomaly", 0.25)
@@ -227,10 +257,14 @@ class VoiceGuardSession:
                     "Please enter your 6-digit hardware authorization code on the keypad."
                 )
                 decision = "STEP_UP_DTMF"
+            elif self.amount_usd <= 0 or self.beneficiary is None:
+                self.state = "AWAITING_REQUEST"
+                reply = "Please specify the payment amount (USD or HKD) and verified beneficiary ID."
+                decision = "AWAITING_REQUEST"
             else:
                 self.state = "ALLOW"
                 reply = (
-                    f"Request approved for {self.beneficiary or 'verified beneficiary'} "
+                    f"Request approved for {self.beneficiary} "
                     f"(${self.amount_usd:,.0f}). Audit receipt logged."
                 )
                 decision = "ALLOW"
@@ -269,9 +303,25 @@ class VoiceGuardSession:
                     "reasons": self.reasons,
                 }
 
-            self.dtmf_buffer += digits
             pin_len = len(self.policy.step_up_pin)
-            if len(self.dtmf_buffer) < pin_len:
+            if "*" in digits:
+                self.dtmf_buffer = ""
+                self._record("dtmf_cleared", {"reason": "star_key"})
+                return {
+                    "type": "control",
+                    "action": "dtmf_cleared",
+                    "collected": 0,
+                    "decision": "STEP_UP_DTMF",
+                    "risk_score": self.risk_score,
+                }
+            # Allow phone '#' terminator to submit immediately when present
+            submitted = digits.endswith("#")
+            clean_digits = digits.rstrip("#")
+            if "#" in clean_digits:
+                self._record("dtmf_invalid", {"digit": digits[:16]})
+                return {"type": "text", "token": "Invalid keypad character sequence.", "last": True, "decision": self.state, "risk_score": self.risk_score}
+            self.dtmf_buffer += clean_digits
+            if not submitted and len(self.dtmf_buffer) < pin_len:
                 self._record("dtmf_digit", {"collected": len(self.dtmf_buffer)})
                 return {
                     "type": "control",

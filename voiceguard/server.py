@@ -9,10 +9,11 @@ import json
 import os
 import socket
 import struct
+import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .llm_agent import ConversationalLLMAgent, DecisionContext, chunk_for_relay
 from .outbound_dialer import trigger_outbound_call
@@ -23,13 +24,20 @@ from .twiml_relay import build_conversation_relay_twiml
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_BODY_BYTES = 262_144
 MAX_WS_FRAME_BYTES = 65_536
+MAX_WS_FRAGMENTS = 64
+MAX_SIMULATE_FRAMES = 200
+WS_SEMAPHORE = threading.BoundedSemaphore(64)
 
 
 def _origin_tuple(url: str) -> tuple[str, str, int] | None:
-    p = urllib.parse.urlparse(url)
+    try:
+        p = urllib.parse.urlparse(url)
+        port_raw = p.port
+    except ValueError:
+        return None
     if p.scheme not in {"http", "https"} or not p.hostname:
         return None
-    port = p.port if p.port is not None else (443 if p.scheme == "https" else 80)
+    port = port_raw if port_raw is not None else (443 if p.scheme == "https" else 80)
     return (p.scheme, p.hostname.lower(), port)
 
 
@@ -43,7 +51,7 @@ def verify_relay_token(secret: str, token: str, max_age_sec: int = 300) -> bool:
     if not secret or not token or "." not in token:
         return False
     ts_s, sig = token.split(".", 1)
-    if not ts_s.isdigit():
+    if not (ts_s.isascii() and ts_s.isdigit()):
         return False
     ts = int(ts_s)
     if abs(int(time.time()) - ts) > max_age_sec:
@@ -58,7 +66,8 @@ def _allowed_origin(origin: str | None, host: str | None, env_map: Mapping[str, 
     orig_t = _origin_tuple(origin)
     if orig_t is None:
         return False
-    allowed = ((env_map or os.environ).get("VOICEGUARD_ALLOWED_ORIGINS") or "").strip()
+    env = env_map if env_map is not None else os.environ
+    allowed = (env.get("VOICEGUARD_ALLOWED_ORIGINS") or "").strip()
     if allowed:
         return any(_origin_tuple(o.strip()) == orig_t for o in allowed.split(",") if o.strip())
     if host:
@@ -78,8 +87,12 @@ def _read_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def ws_recv_frame(sock: socket.socket, require_masked: bool = False) -> tuple[int, bytes]:
-    """Read a WebSocket message, reassembling RFC 6455 fragmented continuation frames."""
+def ws_recv_frame(
+    sock: socket.socket,
+    require_masked: bool = False,
+    on_ping: Callable[[bytes], None] | None = None,
+) -> tuple[int, bytes]:
+    """Read a WebSocket message, reassembling RFC 6455 fragmented frames & handling interleaved control frames."""
     full_opcode = None
     chunks: list[bytes] = []
     total = 0
@@ -95,6 +108,9 @@ def ws_recv_frame(sock: socket.socket, require_masked: bool = False) -> tuple[in
             length = struct.unpack("!H", _read_exact(sock, 2))[0]
         elif length == 127:
             length = struct.unpack("!Q", _read_exact(sock, 8))[0]
+        if opcode >= 0x8:  # RFC 6455 §5.5 control frames MUST NOT be fragmented and <= 125 bytes
+            if not fin or length > 125:
+                raise ValueError("Invalid RFC 6455 control frame")
         total += length
         if total > MAX_WS_FRAME_BYTES:
             raise ValueError("WebSocket frame too large")
@@ -102,12 +118,21 @@ def ws_recv_frame(sock: socket.socket, require_masked: bool = False) -> tuple[in
         payload = _read_exact(sock, length) if length else b""
         if masked:
             payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        if opcode >= 0x8:  # Control frame
+        if opcode >= 0x8:
+            if opcode == 0x9 and chunks:
+                # Interleaved Ping mid-fragmentation: answer inline without dropping chunks
+                if on_ping is not None:
+                    on_ping(payload)
+                continue
             return opcode, payload
         if full_opcode is None:
+            if opcode == 0x0:
+                raise ValueError("Unexpected continuation frame (RFC 6455 §5.4)")
             full_opcode = opcode
         elif opcode != 0x0:
             raise ValueError("Expected RFC 6455 continuation frame")
+        if len(chunks) >= MAX_WS_FRAGMENTS:
+            raise ValueError("Too many WebSocket continuation fragments")
         chunks.append(payload)
         if fin:
             return full_opcode, b"".join(chunks)
@@ -133,6 +158,10 @@ def make_handler(env: dict[str, str] | None = None) -> type[BaseHTTPRequestHandl
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            super().setup()
+            self.connection.settimeout(15.0)
 
         def _cors_headers(self) -> None:
             origin = self.headers.get("Origin")
@@ -160,7 +189,7 @@ def make_handler(env: dict[str, str] | None = None) -> type[BaseHTTPRequestHandl
             self.wfile.write(raw)
 
         def _read_body(self) -> tuple[bytes | None, tuple[int, str] | None]:
-            if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
                 return None, (411, "chunked_encoding_unsupported")
             raw_len = self.headers.get("Content-Length")
             if raw_len is None:
@@ -184,13 +213,17 @@ def make_handler(env: dict[str, str] | None = None) -> type[BaseHTTPRequestHandl
                 rt = (qs.get("rt") or [""])[0]
                 sig = self.headers.get("X-Twilio-Signature", "")
                 pub_ws = cfg("PUBLIC_RELAY_WSS_URL", "")
-                sig_ok = bool(pub_ws and sig and validate_twilio_signature(auth_token, pub_ws, {}, sig))
+                sig_url = f"{pub_ws}?{parsed_req.query}" if (pub_ws and parsed_req.query and "?" not in pub_ws) else pub_ws
+                sig_ok = bool(pub_ws and sig and (validate_twilio_signature(auth_token, sig_url, {}, sig) or validate_twilio_signature(auth_token, pub_ws, {}, sig)))
                 if not verify_relay_token(auth_token, rt) and not sig_ok:
                     self._send_json(403, {"error": "relay_auth_required"})
                     return
             ws_key = self.headers.get("Sec-WebSocket-Key", "").strip()
-            if self.headers.get("Upgrade", "").lower() != "websocket" or not ws_key:
+            if self.headers.get("Upgrade", "").lower() != "websocket" or not ws_key or not ws_key.isascii():
                 self._send_json(400, {"error": "websocket_upgrade_required"})
+                return
+            if not WS_SEMAPHORE.acquire(blocking=False):
+                self._send_json(503, {"error": "ws_capacity_reached"})
                 return
             accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
             self.send_response(101, "Switching Protocols")
@@ -207,7 +240,11 @@ def make_handler(env: dict[str, str] | None = None) -> type[BaseHTTPRequestHandl
             sock.settimeout(60.0)
             try:
                 while True:
-                    opcode, payload = ws_recv_frame(sock, require_masked=True)
+                    opcode, payload = ws_recv_frame(
+                        sock,
+                        require_masked=True,
+                        on_ping=lambda p: ws_send_frame(sock, 0xA, p),
+                    )
                     if opcode == 0x8:  # Close
                         ws_send_frame(sock, 0x8, b"")
                         break
@@ -224,7 +261,10 @@ def make_handler(env: dict[str, str] | None = None) -> type[BaseHTTPRequestHandl
                     if not isinstance(frame, dict):
                         continue
                     resp = sess.handle_frame(frame)
-                    if resp.get("type") == "text" and frame.get("type") == "prompt":
+                    # Twilio ConversationRelay accepts only official server messages (never internal type:"control")
+                    if resp.get("type") != "text":
+                        continue
+                    if frame.get("type") == "prompt":
                         ctx = DecisionContext(
                             decision=str(resp.get("decision", sess.state)),
                             risk_score=float(resp.get("risk_score", sess.risk_score)),
@@ -234,16 +274,17 @@ def make_handler(env: dict[str, str] | None = None) -> type[BaseHTTPRequestHandl
                             caller_text=str(frame.get("voicePrompt", "")),
                             default_reply=str(resp.get("token", "")),
                         )
-                        spoken, llm_mode = llm_agent.compose_reply(ctx)
+                        spoken, _llm_mode = llm_agent.compose_reply(ctx)
                         for tok_frame in chunk_for_relay(spoken):
                             out_msg = {"type": "text", "token": str(tok_frame["token"]), "last": bool(tok_frame["last"])}
                             ws_send_frame(sock, 0x1, json.dumps(out_msg, allow_nan=False).encode("utf-8"))
                     else:
-                        wire = {"type": "text", "token": str(resp.get("token", "")), "last": bool(resp.get("last", True))} if resp.get("type") == "text" else resp
+                        wire = {"type": "text", "token": str(resp.get("token", "")), "last": bool(resp.get("last", True))}
                         ws_send_frame(sock, 0x1, json.dumps(wire, allow_nan=False).encode("utf-8"))
             except (ConnectionError, TimeoutError, socket.timeout, OSError, ValueError):
                 return
             finally:
+                WS_SEMAPHORE.release()
                 self.close_connection = True
 
         def do_OPTIONS(self) -> None:  # noqa: N802
@@ -298,7 +339,11 @@ def make_handler(env: dict[str, str] | None = None) -> type[BaseHTTPRequestHandl
                     if not validate_twilio_signature(auth_token, public_url, params, sig):
                         self._send_json(403, {"error": "invalid_twilio_signature"})
                         return
-                wss_url = cfg("PUBLIC_RELAY_WSS_URL", "wss://example.invalid/ws/relay")
+                raw_wss = cfg("PUBLIC_RELAY_WSS_URL")
+                if auth_token and not insecure_dev and (not raw_wss or "example.invalid" in raw_wss):
+                    self._send_json(503, {"error": "public_relay_wss_url_required"})
+                    return
+                wss_url = raw_wss or "wss://example.invalid/ws/relay"
                 if auth_token:
                     sep = "&" if "?" in wss_url else "?"
                     wss_url = f"{wss_url}{sep}rt={make_relay_token(auth_token)}"
@@ -325,6 +370,9 @@ def make_handler(env: dict[str, str] | None = None) -> type[BaseHTTPRequestHandl
                     return
                 if not isinstance(data, dict) or not isinstance(data.get("frames"), list):
                     self._send_json(400, {"error": "expected_object_with_frames_list"})
+                    return
+                if len(data["frames"]) > MAX_SIMULATE_FRAMES:
+                    self._send_json(413, {"error": f"too_many_frames_max_{MAX_SIMULATE_FRAMES}"})
                     return
                 pin = cfg("VOICEGUARD_STEP_UP_PIN", "482910")
                 sess = VoiceGuardSession(SessionPolicy(step_up_pin=pin))
@@ -377,8 +425,14 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8088)
     args = parser.parse_args()
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler())
+    httpd.daemon_threads = True
     print(f"VoiceGuard AI listening on http://{args.host}:{args.port} (WS: /ws/relay)")
-    httpd.serve_forever()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
 
 
 if __name__ == "__main__":

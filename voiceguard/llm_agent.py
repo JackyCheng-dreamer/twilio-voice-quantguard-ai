@@ -49,6 +49,20 @@ class DecisionContext:
     default_reply: str
 
 
+NEGATED_PREFIX_RE = re.compile(
+    r"(?:cannot|can't|not|never|unable\s+to|won't|will\s+not|refus(?:e|ed|es)\s+to|without|until(?:\s+\w+){0,3}\s+(?:is|are)?)\s+(?:be\s+)?$",
+    re.IGNORECASE,
+)
+
+
+def _has_unnegated_approval(text: str) -> bool:
+    for m in FORBIDDEN_ALLOW_RE.finditer(text):
+        prefix = text[max(0, m.start() - 40) : m.start()]
+        if not NEGATED_PREFIX_RE.search(prefix):
+            return True
+    return False
+
+
 def sanitize_llm_reply(text: str, ctx: DecisionContext) -> str:
     """Guardrail preventing adversarial LLM outputs from contradicting a security hold."""
     clean = " ".join((text or "").strip().split())
@@ -56,7 +70,7 @@ def sanitize_llm_reply(text: str, ctx: DecisionContext) -> str:
         return ctx.default_reply
     if ctx.decision in {"BLOCK_HOLD", "LOCKED_FRAUD_REVIEW", "STEP_UP_DTMF"}:
         low = clean.lower()
-        if any(bad in low for bad in FORBIDDEN_ALLOW_PHRASES) or FORBIDDEN_ALLOW_RE.search(clean):
+        if any(bad in low for bad in FORBIDDEN_ALLOW_PHRASES) or _has_unnegated_approval(clean):
             return ctx.default_reply
     # Keep phone replies concise and natural for voice TTS (max ~420 chars)
     return clean[:420]

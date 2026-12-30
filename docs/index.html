@@ -26,8 +26,9 @@
     .msg.alert { background:#2a1216; border-left:3px solid var(--red); }
     .msg.dtmf { background:#261f0d; border-left:3px solid var(--amber); }
     .kpis { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-bottom:14px; }
-    .kpi { background:#09101f; border:1px solid var(--line); border-radius:12px; padding:12px; }
-    .kpi .val { font-size:21px; font-weight:700; margin-top:4px; }
+    @media (max-width:600px){ .kpis{ grid-template-columns:1fr; } }
+    .kpi { background:#09101f; border:1px solid var(--line); border-radius:12px; padding:12px; min-width:0; }
+    .kpi .val { font-size:clamp(15px,2vw,21px); font-weight:700; margin-top:4px; overflow-wrap:anywhere; }
     .kpi .lbl { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
     pre { background:#050811; border:1px solid var(--line); border-radius:12px; padding:12px; font-size:12px; color:#a5f3fc; overflow:auto; max-height:200px; margin:8px 0 0; }
     .controls { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
@@ -61,12 +62,12 @@
     <div class="grid">
       <section class="card" role="tabpanel" id="panel-main" aria-labelledby="tab-ok">
         <div class="kpis">
-          <div class="kpi"><div class="lbl">Decision</div><div class="val" id="kpi-dec">LISTENING</div></div>
+          <div class="kpi"><div class="lbl">Decision</div><div class="val" id="kpi-dec">AWAITING_REQUEST</div></div>
           <div class="kpi"><div class="lbl">Risk Score</div><div class="val" id="kpi-risk">0.00</div></div>
           <div class="kpi"><div class="lbl">Amount (USD)</div><div class="val" id="kpi-amt">$0</div></div>
         </div>
         <h2>Live Interactive Transcript</h2>
-        <div class="log" id="transcript"></div>
+        <div class="log" id="transcript" role="log" aria-live="polite"></div>
         <div class="controls">
           <input id="prompt-in" type="text" placeholder="Type any caller utterance (e.g. 'Wire 22,000 dollars to SUPP-CLOUD-88')" aria-label="Caller utterance" />
           <button class="act" id="btn-send">Send Turn</button>
@@ -114,18 +115,25 @@
       const pair = DTMF_FREQS[digit];
       if (!pair) return;
       if (!sharedAudioCtx) sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
-      if (sharedAudioCtx.state === "suspended") sharedAudioCtx.resume();
-      pair.forEach(freq => {
-        const osc = sharedAudioCtx.createOscillator(), g = sharedAudioCtx.createGain();
-        osc.frequency.value = freq; g.gain.value = 0.035;
-        osc.connect(g); g.connect(sharedAudioCtx.destination);
-        osc.start(); osc.stop(sharedAudioCtx.currentTime + 0.11);
-      });
+      if (sharedAudioCtx.state === "suspended") {
+        sharedAudioCtx.resume().then(() => playOsc(pair)).catch(() => {});
+        return;
+      }
+      playOsc(pair);
     } catch (_) {}
+  }
+  function playOsc(pair) {
+    pair.forEach(freq => {
+      const osc = sharedAudioCtx.createOscillator(), g = sharedAudioCtx.createGain();
+      osc.frequency.value = freq; g.gain.value = 0.035;
+      osc.connect(g); g.connect(sharedAudioCtx.destination);
+      osc.start(); osc.stop(sharedAudioCtx.currentTime + 0.11);
+    });
   }
 
   let st;
   function resetState() {
+    if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch (_) {} }
     st = { state: "INIT", ben: null, amt: 0, risk: 0, factors: {}, buf: "", tries: 0 };
     document.getElementById("transcript").replaceChildren();
     pushMsg("agent", "VoiceGuard AI: Security check ready. State your amount and beneficiary ID.");
@@ -133,11 +141,21 @@
   }
 
   function extractAmount(text) {
-    const mh = text.match(/(?:hk\$|hkd\s*)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)|(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?:hkd|hong kong dollars?)\b/i);
-    if (mh) return +(((mh[1] || mh[2]).replace(/,/g, "")) / 7.8).toFixed(2);
-    const mu = text.match(/(?:\$|usd\s*)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)|(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(?:dollars?|usd|bucks)\b/i);
-    if (mu) return +(mu[1] || mu[2]).replace(/,/g, "");
-    return null;
+    const MULT = { k: 1e3, thousand: 1e3, m: 1e6, million: 1e6, b: 1e9, billion: 1e9 };
+    const re = /(?:hk\$|hkd\s*)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(k|thousand|m|million|b|billion)?|(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(k|thousand|m|million|b|billion)?\s*(?:hkd|hong\s+kong\s+dollars?)\b|(?:\$|usd\s*)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(k|thousand|m|million|b|billion)?|(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(k|thousand|m|million|b|billion)?\s*(?:(?:u\.?s\.?\s+)?dollars?|usd|bucks)\b/gi;
+    const found = [];
+    let m;
+    while ((m = re.exec(text || "")) !== null) {
+      const isHkd = m[1] !== undefined || m[3] !== undefined;
+      const raw = m[1] || m[3] || m[5] || m[7];
+      const suf = (m[2] || m[4] || m[6] || m[8] || "").toLowerCase();
+      if (!raw) continue;
+      let val = parseFloat(raw.replace(/,/g, "")) * (MULT[suf] || 1);
+      if (!Number.isFinite(val) || val > 1e12) { found.push(1e12); continue; }
+      if (isHkd) val = +(val / 7.8).toFixed(2);
+      if (Number.isFinite(val) && val > 0) found.push(val);
+    }
+    return found.length ? Math.max(...found) : null;
   }
 
   function extractBen(text) {
@@ -207,9 +225,13 @@
         st.state = "STEP_UP_DTMF";
         res = { type: "text", token: "Step-up required for $" + Math.round(st.amt).toLocaleString() + ". Enter 6-digit PIN (demo: 482910).", decision: "STEP_UP_DTMF", risk_score: st.risk };
         pushMsg("agent", "VoiceGuard AI: " + res.token);
+      } else if (st.amt <= 0 || !st.ben) {
+        st.state = "AWAITING_REQUEST";
+        res = { type: "text", token: "Please state the amount (USD or HKD) and verified beneficiary ID.", decision: "AWAITING_REQUEST", risk_score: st.risk };
+        pushMsg("agent", "VoiceGuard AI: " + res.token);
       } else {
         st.state = "ALLOW";
-        res = { type: "text", token: "Approved for " + (st.ben || "verified beneficiary") + " ($" + Math.round(st.amt).toLocaleString() + ").", decision: "ALLOW", risk_score: st.risk };
+        res = { type: "text", token: "Approved for " + st.ben + " ($" + Math.round(st.amt).toLocaleString() + ").", decision: "ALLOW", risk_score: st.risk };
         pushMsg("agent", "VoiceGuard AI: " + res.token);
       }
     } else if (frame.type === "dtmf") {
@@ -217,9 +239,14 @@
       if (st.state !== "STEP_UP_DTMF" || st.risk >= 0.72) {
         res = { type: "text", token: "DTMF denied in state " + st.state + ".", decision: st.state, risk_score: st.risk };
         pushMsg("alert", "VoiceGuard AI: " + res.token);
+      } else if (frame.digit === "*") {
+        st.buf = "";
+        res = { type: "control", action: "dtmf_cleared", collected: 0, decision: st.state, risk_score: st.risk };
+        pushMsg("dtmf", "DTMF buffer cleared (*).");
       } else {
-        st.buf += frame.digit;
-        if (st.buf.length < 6) {
+        const submitNow = frame.digit === "#";
+        if (!submitNow) st.buf += frame.digit;
+        if (!submitNow && st.buf.length < 6) {
           res = { type: "control", action: "collecting_dtmf", collected: st.buf.length, decision: st.state, risk_score: st.risk };
           pushMsg("dtmf", "DTMF digit: " + frame.digit + " (" + st.buf.length + "/6)");
         } else {
@@ -263,33 +290,52 @@
     kp.appendChild(b);
   });
 
-  document.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => loadPreset(b.dataset.sc, b)));
+  const tabs = Array.from(document.querySelectorAll(".tab"));
+  tabs.forEach((b, idx) => {
+    b.addEventListener("click", () => loadPreset(b.dataset.sc, b));
+    b.addEventListener("keydown", e => {
+      if (e.key === "ArrowRight") { e.preventDefault(); const n = tabs[(idx + 1) % tabs.length]; n.focus(); n.click(); }
+      if (e.key === "ArrowLeft") { e.preventDefault(); const p = tabs[(idx - 1 + tabs.length) % tabs.length]; p.focus(); p.click(); }
+    });
+  });
   document.getElementById("btn-send").addEventListener("click", () => {
     const el = document.getElementById("prompt-in");
     if (el.value.trim()) { step({ type: "prompt", voicePrompt: el.value.trim() }); el.value = ""; }
   });
+  document.getElementById("prompt-in").addEventListener("keydown", e => {
+    if (e.key === "Enter") { e.preventDefault(); document.getElementById("btn-send").click(); }
+  });
+  document.getElementById("phone-in").addEventListener("keydown", e => {
+    if (e.key === "Enter") { e.preventDefault(); document.getElementById("btn-dry").click(); }
+  });
   document.getElementById("btn-int").addEventListener("click", () => step({ type: "interrupt" }));
   document.getElementById("btn-reset").addEventListener("click", resetState);
-  let lastSpoken = "";
-  const origPush = pushMsg;
   document.getElementById("btn-tts").addEventListener("click", () => {
     const msgs = Array.from(document.querySelectorAll("#transcript .msg.agent, #transcript .msg.alert"));
     const txt = msgs.length ? msgs[msgs.length - 1].textContent.replace("VoiceGuard AI: ", "") : "";
     if ("speechSynthesis" in window && txt) { window.speechSynthesis.cancel(); window.speechSynthesis.speak(new SpeechSynthesisUtterance(txt)); }
   });
+  let activeRec = null;
   document.getElementById("btn-mic").addEventListener("click", () => {
+    const btn = document.getElementById("btn-mic");
+    if (activeRec) { try { activeRec.abort(); } catch (_) {} activeRec = null; btn.textContent = "🎤 Talk (Live Mic)"; return; }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) { pushMsg("alert", "Browser SpeechRecognition unavailable — type utterance or try Chrome."); return; }
-    const rec = new SR(); rec.lang = "en-US"; rec.interimResults = false;
-    const btn = document.getElementById("btn-mic"); btn.textContent = "Listening...";
-    rec.onresult = ev => {
-      const spoken = ev.results[0][0].transcript;
-      step({ type: "prompt", voicePrompt: spoken });
-      document.getElementById("btn-tts").click();
-    };
-    rec.onend = () => { btn.textContent = "🎤 Talk (Live Mic)"; };
-    rec.onerror = () => { btn.textContent = "🎤 Talk (Live Mic)"; };
-    rec.start();
+    try {
+      const rec = new SR(); activeRec = rec; rec.lang = "en-US"; rec.interimResults = false;
+      btn.textContent = "Listening... (click to stop)";
+      rec.onresult = ev => {
+        const spoken = ev.results[0][0].transcript;
+        step({ type: "prompt", voicePrompt: spoken });
+        document.getElementById("btn-tts").click();
+      };
+      rec.onend = () => { activeRec = null; btn.textContent = "🎤 Talk (Live Mic)"; };
+      rec.onerror = ev => { activeRec = null; btn.textContent = "🎤 Talk (Live Mic)"; pushMsg("alert", "Mic error (" + (ev.error || "unknown") + ") — check permission or type utterance below."); };
+      rec.start();
+    } catch (err) {
+      activeRec = null; btn.textContent = "🎤 Talk (Live Mic)";
+      pushMsg("alert", "Could not start microphone: " + (err.message || err));
+    }
   });
   document.getElementById("twiml-box").textContent = '<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Connect>\n    <ConversationRelay url="wss://your-host/ws/relay"\n      dtmfDetection="true" interruptible="true"/>\n  </Connect>\n</Response>';
   document.getElementById("btn-dry").addEventListener("click", () => {

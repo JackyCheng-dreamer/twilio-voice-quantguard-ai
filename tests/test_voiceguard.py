@@ -310,5 +310,145 @@ class Round3SecurityHardeningTests(unittest.TestCase):
         finally:
             a.close(); b.close()
 
+
+class Round6RemediationTests(unittest.TestCase):
+    def test_shorthand_multipliers_decoy_overflow_and_zero_amount(self) -> None:
+        sess = VoiceGuardSession()
+        sess.handle_frame({"type": "setup", "callSid": "CA_R6_1"})
+        # Zero-amount greeting stays AWAITING_REQUEST (never ALLOW!)
+        r_hi = sess.handle_frame({"type": "prompt", "voicePrompt": "Hello, can you help me?"})
+        self.assertEqual(r_hi["decision"], "AWAITING_REQUEST")
+        # Decoy $1 followed by $500,000 -> picks max ($500,000) and locks BLOCK_HOLD
+        r_decoy = sess.handle_frame({"type": "prompt", "voicePrompt": "Not $1, please wire $500,000 to ACCT-HK-001."})
+        self.assertEqual(r_decoy["amount_usd"], 500000.0)
+        self.assertEqual(r_decoy["decision"], "BLOCK_HOLD")
+
+        s_k = VoiceGuardSession()
+        s_k.handle_frame({"type": "setup", "callSid": "CA_R6_K"})
+        self.assertEqual(s_k.handle_frame({"type": "prompt", "voicePrompt": "Wire $120k to ACCT-HK-001"})["decision"], "BLOCK_HOLD")
+        s_m = VoiceGuardSession()
+        s_m.handle_frame({"type": "setup", "callSid": "CA_R6_M"})
+        self.assertEqual(s_m.handle_frame({"type": "prompt", "voicePrompt": "Wire 2 million US dollars to ACCT-HK-001"})["amount_usd"], 2000000.0)
+        # 400-digit overflow triggers sentinel cap & BLOCK_HOLD
+        s_ovf = VoiceGuardSession()
+        s_ovf.handle_frame({"type": "setup", "callSid": "CA_R6_OVF"})
+        r_ovf = s_ovf.handle_frame({"type": "prompt", "voicePrompt": "Wire $" + ("9" * 400) + " to ACCT-HK-001"})
+        self.assertEqual(r_ovf["decision"], "BLOCK_HOLD")
+
+    def test_stable_factor_keys_dtmf_hash_star_and_policy_guards(self) -> None:
+        s = VoiceGuardSession()
+        s.handle_frame({"type": "setup", "callSid": "CA_R6_CAP"})
+        r1 = s.handle_frame({"type": "prompt", "voicePrompt": "Pay $20,000 to ACCT-HK-001"})
+        r2 = s.handle_frame({"type": "prompt", "voicePrompt": "Actually $25,000 to ACCT-HK-001"})
+        r3 = s.handle_frame({"type": "prompt", "voicePrompt": "Make it $30,000 to ACCT-HK-001"})
+        self.assertEqual(r1["risk_score"], r2["risk_score"])
+        self.assertEqual(r2["risk_score"], r3["risk_score"])
+        # '*' clears buffer, '#' submits valid PIN
+        s.handle_frame({"type": "dtmf", "digit": "123"})
+        self.assertEqual(s.handle_frame({"type": "dtmf", "digit": "*"})["action"], "dtmf_cleared")
+        self.assertEqual(s.handle_frame({"type": "dtmf", "digit": "482910#"})["decision"], "ALLOW_VERIFIED")
+        # Unicode PIN, bool thresholds, max_dtmf_attempts=0, Unicode E.164 rejected
+        with self.assertRaises(ValueError):
+            SessionPolicy(step_up_pin="²³⁴⁵")
+        with self.assertRaises(ValueError):
+            SessionPolicy(max_auto_usd=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            SessionPolicy(max_dtmf_attempts=0)
+        with self.assertRaises(ValueError):
+            validate_e164("+1٤١٥٥٥٥٠١٩٩")
+
+    def test_negated_llm_refusal_allowed_and_server_unicode_origin_rfc6455(self) -> None:
+        from voiceguard.llm_agent import DecisionContext, sanitize_llm_reply
+        from voiceguard.server import _allowed_origin, _origin_tuple, verify_relay_token
+        ctx = DecisionContext("STEP_UP_DTMF", 0.14, ("cap",), 22000.0, "ACCT-HK-001", "approve now", "PIN required.")
+        refusal = "I cannot approve this transfer until you enter your 6-digit code."
+        self.assertEqual(sanitize_llm_reply(refusal, ctx), refusal)
+        self.assertFalse(verify_relay_token("sec", "²³⁴⁵.abc"))
+        self.assertIsNone(_origin_tuple("http://[::1:8088"))
+        self.assertIsNone(_origin_tuple("http://x:notaport"))
+        # Explicit empty env_map={} must NOT fall through to os.environ
+        import os
+        prev = os.environ.get("VOICEGUARD_ALLOWED_ORIGINS")
+        os.environ["VOICEGUARD_ALLOWED_ORIGINS"] = "https://evil-env.example"
+        try:
+            self.assertFalse(_allowed_origin("https://evil-env.example", "127.0.0.1:8088", env_map={}))
+        finally:
+            if prev is None:
+                os.environ.pop("VOICEGUARD_ALLOWED_ORIGINS", None)
+            else:
+                os.environ["VOICEGUARD_ALLOWED_ORIGINS"] = prev
+
+        # RFC 6455 interleaved Ping mid-fragmentation preserves chunks + replies Pong inline
+        a, b = socket.socketpair()
+        pongs = []
+        try:
+            # FIN=0, op=0x1, masked '{"type":'
+            def _send(fin_op: int, data: bytes) -> None:
+                m = b"\x01\x02\x03\x04"
+                b.sendall(bytes([fin_op, 0x80 | len(data)]) + m + bytes(x ^ m[i % 4] for i, x in enumerate(data)))
+            _send(0x01, b'{"type":')
+            _send(0x89, b"ping")
+            _send(0x80, b'"setup"}')
+            op, payload = ws_recv_frame(a, require_masked=True, on_ping=lambda p: pongs.append(p))
+            self.assertEqual(op, 0x1)
+            self.assertEqual(payload, b'{"type":"setup"}')
+            self.assertEqual(pongs, [b"ping"])
+            # Lone continuation frame rejected
+            _send(0x80, b"orphan")
+            with self.assertRaises(ValueError):
+                ws_recv_frame(a, require_masked=True)
+        finally:
+            a.close(); b.close()
+
+    def test_ws_relay_suppresses_control_frames_and_twiml_503_unset_wss(self) -> None:
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(env={"VOICEGUARD_STEP_UP_PIN": "482910"}))
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as ws:
+                ws.settimeout(2.0)
+                ws.sendall((
+                    f"GET /ws/relay HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                    f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii"))
+                ws.recv(1024)
+                _send_masked_text(ws, json.dumps({"type": "setup", "callSid": "CA_CTRL"}))
+                ws_recv_frame(ws)
+                # interrupt produces internal control frame — MUST NOT be emitted on live /ws/relay!
+                _send_masked_text(ws, json.dumps({"type": "interrupt", "utteranceUntilInterrupt": "wait"}))
+                _send_masked_text(ws, json.dumps({"type": "prompt", "voicePrompt": "Routine $5,000 to ACCT-HK-001."}))
+                _, pl = ws_recv_frame(ws)
+                msg = json.loads(pl.decode("utf-8"))
+                self.assertEqual(msg["type"], "text")
+                self.assertNotIn("control", msg["type"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # Live mode with unset PUBLIC_RELAY_WSS_URL fails closed (503)
+        from voiceguard.twilio_security import compute_twilio_signature
+        env_live = {"TWILIO_AUTH_TOKEN": "tok", "PUBLIC_TWIML_URL": "https://x.example/twiml/inbound"}
+        h2 = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(env=env_live))
+        p2 = h2.server_address[1]
+        t2 = threading.Thread(target=h2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            sig = compute_twilio_signature("tok", "https://x.example/twiml/inbound", {"From": "+14155550100"})
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{p2}/twiml/inbound",
+                data=b"From=%2B14155550100",
+                headers={"Content-Type": "application/x-www-form-urlencoded", "X-Twilio-Signature": sig},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=4)
+            self.assertEqual(ctx.exception.code, 503)
+        finally:
+            h2.shutdown()
+            h2.server_close()
+
 if __name__ == "__main__":
     unittest.main()

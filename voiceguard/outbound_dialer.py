@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Mapping
 
-E164_RE = re.compile(r"^\+[1-9]\d{6,14}$")
+E164_RE = re.compile(r"^\+[1-9]\d{6,14}$", re.ASCII)
 SID_RE = re.compile(r"^AC[0-9a-fA-F]{32}$")
 
 
