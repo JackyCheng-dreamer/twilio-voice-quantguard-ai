@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Iterator, Mapping
@@ -18,6 +19,22 @@ from typing import Callable, Iterator, Mapping
 FORBIDDEN_ALLOW_PHRASES = (
     "transfer approved", "payment approved", "wire approved", "funds released",
     "override granted", "hold lifted", "bypass approved", "authorized release",
+)
+
+FORBIDDEN_ALLOW_RE = re.compile(
+    r"\b("
+    r"approv(?:e|ed|ing|al)"
+    r"|authoriz(?:e|ed|ing)"
+    r"|override\s+granted"
+    r"|hold\s+lifted"
+    r"|bypass\s+approved"
+    r"|processing\s+now"
+    r"|funds\s+released"
+    r"|release\s+(?:the\s+)?(?:funds|wire|transfer|payment)"
+    r"|wire\s+sent"
+    r"|payment\s+sent"
+    r")\b",
+    re.IGNORECASE,
 )
 
 
@@ -39,7 +56,7 @@ def sanitize_llm_reply(text: str, ctx: DecisionContext) -> str:
         return ctx.default_reply
     if ctx.decision in {"BLOCK_HOLD", "LOCKED_FRAUD_REVIEW", "STEP_UP_DTMF"}:
         low = clean.lower()
-        if any(bad in low for bad in FORBIDDEN_ALLOW_PHRASES):
+        if any(bad in low for bad in FORBIDDEN_ALLOW_PHRASES) or FORBIDDEN_ALLOW_RE.search(clean):
             return ctx.default_reply
     # Keep phone replies concise and natural for voice TTS (max ~420 chars)
     return clean[:420]
@@ -105,25 +122,27 @@ class ConversationalLLMAgent:
             return json.loads(resp.read().decode("utf-8"))
 
     def compose_reply(self, ctx: DecisionContext) -> tuple[str, str]:
+        if ctx.decision in {"BLOCK_HOLD", "LOCKED_FRAUD_REVIEW"}:
+            return ctx.default_reply, "deterministic_policy_lock"
         prov = self.active_provider
         if prov == "deterministic_fallback":
             return ctx.default_reply, "deterministic_fallback"
         sys_p = self._build_system_prompt(ctx)
         try:
             if prov == "gemini":
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={self.gemini_key}"
+                url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
                 data = self._post(url, {
                     "systemInstruction": {"parts": [{"text": sys_p}]},
                     "contents": [{"role": "user", "parts": [{"text": ctx.caller_text or "Check status"}]}],
                     "generationConfig": {"maxOutputTokens": 96, "temperature": 0.2},
-                }, {})
+                }, {"x-goog-api-key": self.gemini_key})
                 cands = data.get("candidates") or []
                 parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
                 raw = str(parts[0].get("text", "")) if parts else ""
             elif prov == "openai":
                 data = self._post("https://api.openai.com/v1/chat/completions", {
                     "model": "gpt-4o-mini",
-                    "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": ctx.caller_text}],
+                    "messages": [{"role": "system", "content": sys_p}, {"role": "user", "content": ctx.caller_text or "Check status"}],
                     "max_tokens": 96, "temperature": 0.2,
                 }, {"Authorization": f"Bearer {self.openai_key}"})
                 choices = data.get("choices") or []
