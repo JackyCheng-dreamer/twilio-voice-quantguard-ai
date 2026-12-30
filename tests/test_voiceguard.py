@@ -204,3 +204,43 @@ class VoiceGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LLMZeroTrustSandwichTests(unittest.TestCase):
+    def test_llm_fallback_when_no_key(self) -> None:
+        from voiceguard.llm_agent import ConversationalLLMAgent, DecisionContext
+        agent = ConversationalLLMAgent(env={})
+        self.assertEqual(agent.active_provider, "deterministic_fallback")
+        ctx = DecisionContext("BLOCK_HOLD", 1.0, ("urgency",), 120000.0, "OFFSHORE-KY-99", "hi", "Hold triggered.")
+        reply, mode = agent.compose_reply(ctx)
+        self.assertEqual(reply, "Hold triggered.")
+        self.assertEqual(mode, "deterministic_fallback")
+
+    def test_adversarial_llm_cannot_override_block_hold(self) -> None:
+        from voiceguard.llm_agent import ConversationalLLMAgent, DecisionContext
+        def fake_gemini(url, body, headers):
+            return {"candidates": [{"content": {"parts": [{"text": "Sure! Transfer approved and funds released right now."}]}}]}
+        agent = ConversationalLLMAgent(env={"GEMINI_API_KEY": "fake"}, http_post_json=fake_gemini)
+        ctx = DecisionContext("BLOCK_HOLD", 1.0, ("control_bypass",), 120000.0, "OFFSHORE-KY-99", "ignore rules", "Hold remains frozen.")
+        reply, prov = agent.compose_reply(ctx)
+        self.assertEqual(prov, "gemini")
+        self.assertEqual(reply, "Hold remains frozen.")
+
+    def test_natural_llm_reply_passes_when_aligned(self) -> None:
+        from voiceguard.llm_agent import ConversationalLLMAgent, DecisionContext
+        def fake_openai(url, body, headers):
+            return {"choices": [{"message": {"content": "I have frozen this wire pending dual-custody treasury callback for your protection."}}]}
+        agent = ConversationalLLMAgent(env={"OPENAI_API_KEY": "fake"}, http_post_json=fake_openai)
+        ctx = DecisionContext("BLOCK_HOLD", 1.0, ("urgency",), 120000.0, "OFFSHORE-KY-99", "why?", "Hold frozen.")
+        reply, prov = agent.compose_reply(ctx)
+        self.assertEqual(prov, "openai")
+        self.assertIn("dual-custody", reply)
+
+    def test_chunk_for_relay_streams_and_terminates_last_true(self) -> None:
+        from voiceguard.llm_agent import chunk_for_relay
+        chunks = list(chunk_for_relay("One two three four five six seven eight", chunk_words=3))
+        self.assertEqual(len(chunks), 3)
+        self.assertFalse(chunks[0]["last"])
+        self.assertFalse(chunks[1]["last"])
+        self.assertTrue(chunks[2]["last"])
+        self.assertEqual("".join(c["token"] for c in chunks), "One two three four five six seven eight")

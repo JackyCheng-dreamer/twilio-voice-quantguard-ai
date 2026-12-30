@@ -24,6 +24,9 @@ ConversationRelay (WSS /ws/relay) ◀──────────────�
   • Exact-length 6-digit constant-time DTMF           • Immutable Deep-Copied Audit Log
 ```
 
+## Zero-Trust Sandwiched Streaming LLM (`voiceguard/llm_agent.py`)
+Set `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` for live natural conversational responses streamed token-by-token over `/ws/relay` RFC 6455 frames. `VoiceGuardSession` always computes the security verdict **first**; adversarial LLM replies cannot contradict `BLOCK_HOLD` or `STEP_UP_DTMF`.
+
 ## Quick Start (Zero Third-Party Dependencies)
 ```bash
 python3 -m unittest discover -s tests -v

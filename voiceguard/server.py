@@ -13,6 +13,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from .llm_agent import ConversationalLLMAgent, DecisionContext, chunk_for_relay
 from .outbound_dialer import trigger_outbound_call
 from .relay_session import SessionPolicy, VoiceGuardSession
 from .twilio_security import validate_twilio_signature
@@ -152,6 +153,7 @@ def make_handler(env: dict[str, str] | None = None) -> type[BaseHTTPRequestHandl
 
             pin = cfg("VOICEGUARD_STEP_UP_PIN", "482910")
             sess = VoiceGuardSession(SessionPolicy(step_up_pin=pin))
+            llm_agent = ConversationalLLMAgent(env=env)
             sock = self.connection
             sock.settimeout(60.0)
             try:
@@ -173,8 +175,22 @@ def make_handler(env: dict[str, str] | None = None) -> type[BaseHTTPRequestHandl
                     if not isinstance(frame, dict):
                         continue
                     resp = sess.handle_frame(frame)
-                    # ConversationRelay expects `type: "text"` replies or control acks
-                    ws_send_frame(sock, 0x1, json.dumps(resp, allow_nan=False).encode("utf-8"))
+                    if resp.get("type") == "text" and frame.get("type") == "prompt":
+                        ctx = DecisionContext(
+                            decision=str(resp.get("decision", sess.state)),
+                            risk_score=float(resp.get("risk_score", sess.risk_score)),
+                            reasons=tuple(resp.get("reasons", [])),
+                            amount_usd=float(resp.get("amount_usd", sess.amount_usd)),
+                            beneficiary=resp.get("beneficiary", sess.beneficiary),
+                            caller_text=str(frame.get("voicePrompt", "")),
+                            default_reply=str(resp.get("token", "")),
+                        )
+                        spoken, llm_mode = llm_agent.compose_reply(ctx)
+                        for tok_frame in chunk_for_relay(spoken):
+                            out_msg = {**tok_frame, "decision": ctx.decision, "risk_score": ctx.risk_score, "llm_mode": llm_mode}
+                            ws_send_frame(sock, 0x1, json.dumps(out_msg, allow_nan=False).encode("utf-8"))
+                    else:
+                        ws_send_frame(sock, 0x1, json.dumps(resp, allow_nan=False).encode("utf-8"))
             except (ConnectionError, TimeoutError, socket.timeout, OSError, ValueError):
                 return
             finally:
