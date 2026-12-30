@@ -4,25 +4,34 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-from typing import Mapping
+from typing import Mapping, Sequence
 
 
-def build_signature_payload(url: str, params: Mapping[str, str] | None = None) -> str:
+def build_signature_payload(
+    url: str,
+    params: Mapping[str, str | Sequence[str]] | None = None,
+) -> str:
     """Concatenate normalized webhook URL with sorted POST key-value pairs."""
     clean_url = (url or "").strip()
     if not params:
         return clean_url
     parts = [clean_url]
     for key in sorted(params.keys()):
-        parts.append(str(key))
-        parts.append(str(params[key]))
+        val = params[key]
+        if isinstance(val, (list, tuple)):
+            for item in sorted(str(x) for x in val):
+                parts.append(str(key))
+                parts.append(item)
+        else:
+            parts.append(str(key))
+            parts.append(str(val))
     return "".join(parts)
 
 
 def compute_twilio_signature(
     auth_token: str,
     url: str,
-    params: Mapping[str, str] | None = None,
+    params: Mapping[str, str | Sequence[str]] | None = None,
 ) -> str:
     """Compute Base64(HMAC-SHA1(auth_token, url + sorted(params)))."""
     if not auth_token or not url:
@@ -35,7 +44,7 @@ def compute_twilio_signature(
 def validate_twilio_signature(
     auth_token: str,
     url: str,
-    params: Mapping[str, str] | None,
+    params: Mapping[str, str | Sequence[str]] | None,
     signature: str,
 ) -> bool:
     """Constant-time verification of X-Twilio-Signature header."""

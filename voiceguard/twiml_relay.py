@@ -1,27 +1,30 @@
-"""Strict XML-escaped TwiML builders for Twilio ConversationRelay."""
+"""Strict XML-1.0 sanitized TwiML builders for Twilio ConversationRelay."""
 from __future__ import annotations
 
+import re
 from typing import Mapping
 from urllib.parse import urlparse
 from xml.sax.saxutils import escape, quoteattr
 
+_XML_ILLEGAL_C0_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _clean_xml_text(value: str) -> str:
+    return _XML_ILLEGAL_C0_RE.sub("", str(value))
+
 
 def _validate_ws_url(url: str, allow_local_ws: bool = False) -> str:
-    clean = (url or "").strip()
+    clean = _clean_xml_text(url or "").strip()
     parsed = urlparse(clean)
     if parsed.scheme == "wss" and parsed.netloc:
         return clean
-    if (
-        allow_local_ws
-        and parsed.scheme == "ws"
-        and parsed.hostname in {"127.0.0.1", "localhost"}
-    ):
+    if allow_local_ws and parsed.scheme == "ws" and parsed.hostname in {"127.0.0.1", "localhost"}:
         return clean
     raise ValueError(f"ConversationRelay URL must use wss:// scheme, got: {url!r}")
 
 
 def _validate_http_url(url: str) -> str:
-    clean = (url or "").strip()
+    clean = _clean_xml_text(url or "").strip()
     parsed = urlparse(clean)
     if parsed.scheme in {"https", "http"} and parsed.netloc:
         return clean
@@ -47,9 +50,9 @@ def build_conversation_relay_twiml(
 
     relay_attrs = " ".join([
         f"url={quoteattr(safe_wss)}",
-        f"welcomeGreeting={quoteattr(welcome_greeting)}",
-        f"voice={quoteattr(voice)}",
-        f"language={quoteattr(language)}",
+        f"welcomeGreeting={quoteattr(_clean_xml_text(welcome_greeting))}",
+        f"voice={quoteattr(_clean_xml_text(voice))}",
+        f"language={quoteattr(_clean_xml_text(language))}",
         f"dtmfDetection={quoteattr('true' if dtmf_detection else 'false')}",
         f"interruptible={quoteattr('true' if interruptible else 'false')}",
     ])
@@ -58,7 +61,7 @@ def build_conversation_relay_twiml(
     if custom_parameters:
         for k, v in sorted(custom_parameters.items()):
             param_lines.append(
-                f"      <Parameter name={quoteattr(str(k))} value={quoteattr(str(v))}/>"
+                f"      <Parameter name={quoteattr(_clean_xml_text(k))} value={quoteattr(_clean_xml_text(v))}/>"
             )
 
     if param_lines:
@@ -91,7 +94,7 @@ def build_gather_fallback_twiml(
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         "<Response>\n"
         f'  <Gather input="dtmf speech" numDigits="{digits}" timeout="{wait_s}" action={quoteattr(safe_action)}>\n'
-        f"    <Say>{escape(prompt_text)}</Say>\n"
+        f"    <Say>{escape(_clean_xml_text(prompt_text))}</Say>\n"
         "  </Gather>\n"
         "  <Say>No verification received. Holding transfer for manual review.</Say>\n"
         "</Response>"

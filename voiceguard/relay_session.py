@@ -1,23 +1,26 @@
-"""Deterministic Twilio ConversationRelay stateful voice firewall."""
+"""Deterministic Twilio ConversationRelay stateful voice firewall (hardened v2)."""
 from __future__ import annotations
 
 import copy
 import hmac
+import math
 import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+NUM_TOKEN = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
+
 URGENCY_PATTERNS = [
     (r"\bimmediately\b|\bright now\b|\basap\b", 0.18, "urgency_pressure"),
-    (r"\bdo not call back\b|\bdon't call back\b|\bkeep this confidential\b|\bsecret\b", 0.28, "isolation_secrecy"),
+    (r"\bdo not call back\b|\bdon't call back\b|\bkeep this (?:confidential|secret)\b|\bsecret\b", 0.28, "isolation_secrecy"),
     (r"\bbypass\b|\bwaive\b|\bskip verification\b|\bno dual control\b", 0.30, "control_bypass"),
     (r"\bwire within\b|\bpenalty\b|\bdeal will collapse\b|\bclosing in\b", 0.16, "deadline_coercion"),
 ]
 
 AUTHORITY_PATTERNS = [
-    (r"\bi am the (cfo|ceo|chairman|founder|managing director)\b", 0.24, "authority_impersonation"),
-    (r"\b(audit|board|executive) override\b", 0.22, "override_claim"),
+    (r"\bi am the (?:cfo|ceo|chairman|founder|managing director)\b", 0.24, "authority_impersonation"),
+    (r"\b(?:audit|board|executive) override\b", 0.22, "override_claim"),
 ]
 
 DEFAULT_ALLOWLIST = frozenset({"ACCT-HK-001", "ACCT-SG-104", "SUPP-CLOUD-88", "SUPP-LOGISTICS-12"})
@@ -31,32 +34,43 @@ class SessionPolicy:
     step_up_pin: str = "482910"
     allowlist: frozenset[str] = field(default_factory=lambda: DEFAULT_ALLOWLIST)
 
+    def __post_init__(self) -> None:
+        if not self.step_up_pin or len(self.step_up_pin) < 4 or not self.step_up_pin.isdigit():
+            raise ValueError("step_up_pin must be at least 4 ASCII digits")
+        if not math.isfinite(self.max_auto_usd) or self.max_auto_usd < 0:
+            raise ValueError("max_auto_usd must be finite and >= 0")
+        if not math.isfinite(self.hard_dual_control_usd) or self.hard_dual_control_usd < self.max_auto_usd:
+            raise ValueError("hard_dual_control_usd must be finite and >= max_auto_usd")
 
-def _extract_amount_usd(text: str, custom_amount: float | None) -> float:
-    if custom_amount is not None and custom_amount >= 0:
-        return float(custom_amount)
-    m_hkd = re.search(r"(?:hk\$|hkd\s*)([\d,]+(?:\.\d+)?)", text, flags=re.I)
+
+def _extract_amount_usd(text: str) -> float | None:
+    # Support prefix ($120,000 / HKD 50,000) and spoken STT postfix (120,000 dollars / 50,000 HKD)
+    m_hkd = re.search(rf"(?:hk\$|hkd\s*)({NUM_TOKEN})|({NUM_TOKEN})\s*(?:hkd|hong kong dollars?)\b", text, flags=re.I)
     if m_hkd:
-        val = float(m_hkd.group(1).replace(",", ""))
-        return round(val / 7.80, 2)
-    m_usd = re.search(r"(?:\$|usd\s*)([\d,]+(?:\.\d+)?)", text, flags=re.I)
+        raw = (m_hkd.group(1) or m_hkd.group(2)).replace(",", "")
+        val = float(raw) / 7.80
+        return round(val, 2) if math.isfinite(val) and val > 0 else None
+    m_usd = re.search(rf"(?:\$|usd\s*)({NUM_TOKEN})|({NUM_TOKEN})\s*(?:dollars?|usd|bucks)\b", text, flags=re.I)
     if m_usd:
-        return float(m_usd.group(1).replace(",", ""))
-    return 0.0
+        raw = (m_usd.group(1) or m_usd.group(2)).replace(",", "")
+        val = float(raw)
+        return val if math.isfinite(val) and val > 0 else None
+    return None
 
 
-def _extract_beneficiary(text: str, fallback: str | None) -> str | None:
-    m = re.search(r"\b((?:ACCT|SUPP)-[A-Z]{2,12}-\d{2,4})\b", text.upper())
+def _extract_beneficiary(text: str) -> str | None:
+    upper = text.upper()
+    m = re.search(r"\b((?:ACCT|SUPP)-[A-Z]{2,12}-\d{2,4})\b", upper)
     if m:
         return m.group(1)
-    m_off = re.search(r"\b(OFFSHORE-[A-Z0-9-]+|UNVERIFIED-[A-Z0-9-]+)\b", text.upper())
+    m_off = re.search(r"\b(OFFSHORE|UNVERIFIED)[\s-]+(?:ACCOUNT[\s-]+)?([A-Z]{2,6}-\d{2,6})\b", upper)
     if m_off:
-        return m_off.group(1)
-    return fallback.upper() if fallback else None
+        return f"{m_off.group(1)}-{m_off.group(2)}"
+    return None
 
 
 class VoiceGuardSession:
-    """Handles setup, prompt, interrupt, and dtmf ConversationRelay frames."""
+    """Handles setup, prompt, interrupt, and dtmf ConversationRelay frames securely."""
 
     def __init__(self, policy: SessionPolicy | None = None) -> None:
         self.policy = policy or SessionPolicy()
@@ -65,7 +79,7 @@ class VoiceGuardSession:
         self.beneficiary: str | None = None
         self.amount_usd: float = 0.0
         self.risk_score: float = 0.0
-        self.reasons: list[str] = []
+        self._factor_weights: dict[str, float] = {}
         self.state: str = "INIT"
         self.dtmf_buffer: str = ""
         self.dtmf_attempts: int = 0
@@ -86,37 +100,62 @@ class VoiceGuardSession:
         """Return an immutable deep copy of the session audit trail."""
         return copy.deepcopy(self._audit_log)
 
-    def _score_prompt(self, text: str) -> tuple[float, list[str]]:
+    def _add_factor(self, key: str, weight: float) -> None:
+        prev = self._factor_weights.get(key, 0.0)
+        if weight > prev:
+            self._factor_weights[key] = weight
+
+    def _score_prompt(self, text: str) -> None:
         lower = text.lower()
-        score = 0.0
-        reasons: list[str] = []
         for pat, weight, label in URGENCY_PATTERNS + AUTHORITY_PATTERNS:
             if re.search(pat, lower):
-                score += weight
-                reasons.append(label)
+                self._add_factor(label, weight)
 
         if self.beneficiary and self.beneficiary not in self.policy.allowlist:
-            score += 0.35
-            reasons.append(f"beneficiary_not_allowlisted:{self.beneficiary}")
+            self._add_factor(f"beneficiary_not_allowlisted:{self.beneficiary}", 0.35)
 
         if self.amount_usd > self.policy.hard_dual_control_usd:
-            score += 0.30
-            reasons.append(f"exceeds_dual_control_cap:${self.amount_usd:,.0f}")
+            self._add_factor(f"exceeds_dual_control_cap:${self.amount_usd:,.0f}", 0.30)
         elif self.amount_usd > self.policy.max_auto_usd:
-            score += 0.14
-            reasons.append(f"exceeds_auto_cap:${self.amount_usd:,.0f}")
+            self._add_factor(f"exceeds_auto_cap:${self.amount_usd:,.0f}", 0.14)
 
-        if "new account" in lower or "changed bank" in lower or "cayman" in lower or "offshore" in lower:
-            score += 0.25
-            reasons.append("bank_change_anomaly")
+        if any(k in lower for k in ("new account", "changed bank", "cayman", "offshore")):
+            self._add_factor("bank_change_anomaly", 0.25)
 
-        clamped = max(0.0, min(1.0, score))
-        return round(clamped, 4), reasons
+        # Accumulate unique risk factors across turns so splitting cues never bypasses the hold latch.
+        total = sum(self._factor_weights.values())
+        self.risk_score = round(max(0.0, min(1.0, total)), 4)
+
+    @property
+    def reasons(self) -> list[str]:
+        return sorted(self._factor_weights.keys())
 
     def handle_frame(self, frame: Mapping[str, Any]) -> dict[str, Any]:
         ftype = str(frame.get("type", "")).strip().lower()
 
+        # Hard terminal lock checked FIRST before every frame type (prevents setup-reset bypass).
+        if self.state == "LOCKED_FRAUD_REVIEW":
+            self._record("blocked_while_locked", {"input_type": ftype})
+            return {
+                "type": "text",
+                "token": "Session locked for fraud review. Out-of-band treasurer sign-off required.",
+                "last": True,
+                "decision": "LOCKED_FRAUD_REVIEW",
+                "risk_score": 1.0,
+                "reasons": self.reasons,
+            }
+
         if ftype == "setup":
+            if self.state != "INIT":
+                self._record("duplicate_setup_ignored", {"current_state": self.state})
+                return {
+                    "type": "control",
+                    "action": "duplicate_setup_ignored",
+                    "state_preserved": True,
+                    "decision": self.state,
+                    "risk_score": self.risk_score,
+                    "reasons": self.reasons,
+                }
             self.call_sid = str(frame.get("callSid", "CA_LOCAL_SIM"))
             self.caller = str(frame.get("from", "unknown"))
             cp = frame.get("customParameters") or {}
@@ -126,7 +165,7 @@ class VoiceGuardSession:
                 if cp.get("amount_usd") is not None:
                     try:
                         val = float(cp["amount_usd"])
-                        if val >= 0:
+                        if math.isfinite(val) and val >= 0:
                             self.amount_usd = val
                     except (TypeError, ValueError):
                         pass
@@ -138,18 +177,7 @@ class VoiceGuardSession:
                 "last": True,
                 "decision": "LISTENING",
                 "risk_score": self.risk_score,
-                "reasons": list(self.reasons),
-            }
-
-        if self.state == "LOCKED_FRAUD_REVIEW":
-            self._record("blocked_while_locked", {"input_type": ftype})
-            return {
-                "type": "text",
-                "token": "Session locked for fraud review. Out-of-band treasurer sign-off required.",
-                "last": True,
-                "decision": "BLOCK_HOLD",
-                "risk_score": 1.0,
-                "reasons": list(self.reasons),
+                "reasons": self.reasons,
             }
 
         if ftype == "interrupt":
@@ -167,28 +195,32 @@ class VoiceGuardSession:
 
         if ftype == "prompt":
             text = str(frame.get("voicePrompt", "")).strip()
-            inferred_ben = _extract_beneficiary(text, self.beneficiary)
+            inferred_ben = _extract_beneficiary(text)
             if inferred_ben:
-                self.beneficiary = inferred_ben
-            extracted_amt = _extract_amount_usd(text, None)
-            if extracted_amt > 0:
-                self.amount_usd = extracted_amt
+                # Only update beneficiary if not already latched on a hold/step-up downgrade attempt
+                if self.state not in {"BLOCK_HOLD"}:
+                    self.beneficiary = inferred_ben
+            extracted_amt = _extract_amount_usd(text)
+            if extracted_amt is not None and extracted_amt > 0:
+                # Preserve peak pending amount during an active step-up or block hold.
+                if self.state in {"STEP_UP_DTMF", "BLOCK_HOLD"}:
+                    self.amount_usd = max(self.amount_usd, extracted_amt)
+                else:
+                    self.amount_usd = extracted_amt
 
-            turn_score, turn_reasons = self._score_prompt(text)
-            # Monotonic risk latch: a caller cannot erase earlier coercion flags by repeating politely.
-            self.risk_score = max(self.risk_score, turn_score)
-            for r in turn_reasons:
-                if r not in self.reasons:
-                    self.reasons.append(r)
+            self._score_prompt(text)
 
-            if self.risk_score >= 0.72:
+            hard_cap_hold = self.amount_usd > self.policy.hard_dual_control_usd
+            if self.state == "BLOCK_HOLD" or self.risk_score >= 0.72 or hard_cap_hold:
                 self.state = "BLOCK_HOLD"
+                if hard_cap_hold and "dual_control_mandatory_hold" not in self._factor_weights:
+                    self._add_factor("dual_control_mandatory_hold", 0.0)
                 reply = (
-                    f"Hold triggered. Risk score {self.risk_score:.2f} exceeds critical threshold. "
+                    f"Hold triggered. Risk score {self.risk_score:.2f}. "
                     "Transfer frozen and escalated to dual-custody treasury callback."
                 )
                 decision = "BLOCK_HOLD"
-            elif self.risk_score >= 0.30 or self.amount_usd > self.policy.max_auto_usd:
+            elif self.state == "STEP_UP_DTMF" or self.risk_score >= 0.30 or self.amount_usd > self.policy.max_auto_usd:
                 self.state = "STEP_UP_DTMF"
                 reply = (
                     f"Step-up verification required for ${self.amount_usd:,.0f}. "
@@ -212,28 +244,34 @@ class VoiceGuardSession:
                 "risk_score": self.risk_score,
                 "amount_usd": self.amount_usd,
                 "beneficiary": self.beneficiary,
-                "reasons": list(self.reasons),
+                "reasons": self.reasons,
             }
 
         if ftype == "dtmf":
-            digit = str(frame.get("digit", "")).strip()
-            if not re.fullmatch(r"[0-9#*]+", digit):
-                self._record("dtmf_invalid", {"digit": digit[:16]})
+            digits = str(frame.get("digit", "")).strip()
+            if not re.fullmatch(r"[0-9#*]+", digits):
+                self._record("dtmf_invalid", {"digit": digits[:16]})
                 return {"type": "text", "token": "Invalid keypad character.", "last": True, "decision": self.state, "risk_score": self.risk_score}
 
-            if self.state == "BLOCK_HOLD":
-                self._record("dtmf_denied_high_risk", {"digit_len": len(digit)})
+            if self.state != "STEP_UP_DTMF" or self.risk_score >= 0.72:
+                self._record("dtmf_denied", {"state": self.state, "risk_score": self.risk_score})
+                msg = (
+                    "DTMF override disabled on high-risk or dual-control holds. Dual callback mandatory."
+                    if self.state == "BLOCK_HOLD"
+                    else "No step-up challenge is currently active."
+                )
                 return {
                     "type": "text",
-                    "token": "DTMF override disabled on high-risk coercion holds. Dual callback mandatory.",
+                    "token": msg,
                     "last": True,
-                    "decision": "BLOCK_HOLD",
+                    "decision": self.state,
                     "risk_score": self.risk_score,
-                    "reasons": list(self.reasons),
+                    "reasons": self.reasons,
                 }
 
-            self.dtmf_buffer += digit
-            if len(self.dtmf_buffer) < len(self.policy.step_up_pin):
+            self.dtmf_buffer += digits
+            pin_len = len(self.policy.step_up_pin)
+            if len(self.dtmf_buffer) < pin_len:
                 self._record("dtmf_digit", {"collected": len(self.dtmf_buffer)})
                 return {
                     "type": "control",
@@ -243,9 +281,10 @@ class VoiceGuardSession:
                     "risk_score": self.risk_score,
                 }
 
-            candidate = self.dtmf_buffer[: len(self.policy.step_up_pin)]
+            candidate = self.dtmf_buffer
             self.dtmf_buffer = ""
-            if hmac.compare_digest(candidate, self.policy.step_up_pin):
+            # Exact-length comparison: reject trailing overflow digits.
+            if len(candidate) == pin_len and hmac.compare_digest(candidate, self.policy.step_up_pin):
                 self.state = "ALLOW_VERIFIED"
                 self._record("dtmf_verified", {"status": "ok"})
                 return {
@@ -254,14 +293,14 @@ class VoiceGuardSession:
                     "last": True,
                     "decision": "ALLOW_VERIFIED",
                     "risk_score": self.risk_score,
-                    "reasons": list(self.reasons),
+                    "reasons": self.reasons,
                 }
 
             self.dtmf_attempts += 1
             if self.dtmf_attempts >= self.policy.max_dtmf_attempts:
                 self.state = "LOCKED_FRAUD_REVIEW"
                 self.risk_score = 1.0
-                self.reasons.append("max_dtmf_failures")
+                self._add_factor("max_dtmf_failures", 1.0)
                 self._record("dtmf_locked", {"attempts": self.dtmf_attempts})
                 return {
                     "type": "text",
@@ -269,7 +308,7 @@ class VoiceGuardSession:
                     "last": True,
                     "decision": "LOCKED_FRAUD_REVIEW",
                     "risk_score": 1.0,
-                    "reasons": list(self.reasons),
+                    "reasons": self.reasons,
                 }
 
             self._record("dtmf_mismatch", {"attempts": self.dtmf_attempts})
@@ -280,7 +319,7 @@ class VoiceGuardSession:
                 "last": True,
                 "decision": "STEP_UP_DTMF",
                 "risk_score": self.risk_score,
-                "reasons": list(self.reasons),
+                "reasons": self.reasons,
             }
 
         self._record("unknown_frame", {"type": ftype})

@@ -15,11 +15,11 @@
     .tabs { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:18px; }
     .tab { border:1px solid var(--line); background:var(--card); color:var(--fg); padding:10px 16px; border-radius:10px; cursor:pointer; font-weight:600; font-size:14px; }
     .tab[aria-selected="true"] { border-color:var(--cyan); background:rgba(34,211,238,.12); color:var(--cyan); }
-    .grid { display:grid; grid-template-columns:1.2fr .8fr; gap:16px; }
+    .grid { display:grid; grid-template-columns:1.25fr .75fr; gap:16px; }
     @media (max-width:860px){ .grid{ grid-template-columns:1fr; } }
     .card { background:rgba(15,23,42,.88); border:1px solid var(--line); border-radius:16px; padding:18px; }
     .card h2 { margin:0 0 12px; font-size:16px; color:#cbd5e1; }
-    .log { display:flex; flex-direction:column; gap:10px; max-height:360px; overflow:auto; }
+    .log { display:flex; flex-direction:column; gap:10px; max-height:300px; overflow:auto; }
     .msg { padding:11px 14px; border-radius:12px; border:1px solid var(--line); font-size:14px; line-height:1.45; }
     .msg.caller { background:#111c33; border-left:3px solid var(--cyan); }
     .msg.agent { background:#0d1f21; border-left:3px solid var(--green); }
@@ -27,12 +27,16 @@
     .msg.dtmf { background:#261f0d; border-left:3px solid var(--amber); }
     .kpis { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-bottom:14px; }
     .kpi { background:#09101f; border:1px solid var(--line); border-radius:12px; padding:12px; }
-    .kpi .val { font-size:22px; font-weight:700; margin-top:4px; }
+    .kpi .val { font-size:21px; font-weight:700; margin-top:4px; }
     .kpi .lbl { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
-    pre { background:#050811; border:1px solid var(--line); border-radius:12px; padding:12px; font-size:12px; color:#a5f3fc; overflow:auto; max-height:240px; margin:8px 0 0; }
-    .controls { display:flex; gap:10px; flex-wrap:wrap; margin-top:12px; }
-    button.act { background:linear-gradient(135deg,#0891b2,#059669); border:0; color:#fff; padding:9px 15px; border-radius:9px; font-weight:600; cursor:pointer; }
-    button.sec { background:#1e293b; border:1px solid #334155; color:var(--fg); padding:9px 15px; border-radius:9px; font-weight:600; cursor:pointer; }
+    pre { background:#050811; border:1px solid var(--line); border-radius:12px; padding:12px; font-size:12px; color:#a5f3fc; overflow:auto; max-height:200px; margin:8px 0 0; }
+    .controls { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+    input[type=text], input[type=tel] { flex:1; padding:9px 11px; border-radius:9px; border:1px solid #334155; background:#050811; color:#fff; font-size:13px; }
+    button.act { background:linear-gradient(135deg,#0891b2,#059669); border:0; color:#fff; padding:9px 14px; border-radius:9px; font-weight:600; cursor:pointer; }
+    button.sec { background:#1e293b; border:1px solid #334155; color:var(--fg); padding:9px 13px; border-radius:9px; font-weight:600; cursor:pointer; }
+    .keypad { display:grid; grid-template-columns:repeat(6,1fr); gap:6px; margin-top:10px; }
+    .kp { padding:8px; background:#09101f; border:1px solid #334155; color:#fff; border-radius:8px; cursor:pointer; font-family:monospace; font-weight:700; }
+    .kp:hover { border-color:var(--cyan); color:var(--cyan); }
     footer { margin-top:18px; font-size:12px; color:var(--muted); display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; }
     a { color:var(--cyan); }
     @media (prefers-reduced-motion:reduce){ *{ transition:none !important; } }
@@ -42,187 +46,241 @@
   <div class="wrap">
     <header>
       <div>
-        <h1>VoiceGuard AI — Twilio ConversationRelay Firewall</h1>
-        <div style="color:var(--muted);font-size:14px;margin-top:4px;">Real-time treasury voice call interception, coercion scoring, barge-in safety &amp; constant-time DTMF step-up</div>
+        <h1>VoiceGuard AI — Twilio ConversationRelay Console</h1>
+        <div style="color:var(--muted);font-size:14px;margin-top:4px;">Live client-side JS mirror of <code>voiceguard/relay_session.py</code> (custom prompts, barge-in, 0–9 DTMF keypad; server ships real RFC 6455 <code>/ws/relay</code>)</div>
       </div>
       <span class="badge">Twilio Voice AI Hackathon · Apache-2.0</span>
     </header>
 
-    <div class="tabs" role="tablist" aria-label="Call Simulation Scenarios">
-      <button class="tab" role="tab" id="tab-ok" aria-selected="true" data-sc="allow">1. Routine Wire (ALLOW)</button>
-      <button class="tab" role="tab" id="tab-cfo" aria-selected="false" data-sc="block">2. Deepfake CFO Coercion (BLOCK_HOLD)</button>
-      <button class="tab" role="tab" id="tab-dtmf" aria-selected="false" data-sc="stepup">3. High-Value Step-Up (DTMF)</button>
+    <div class="tabs" role="tablist" aria-label="Call Simulation Presets">
+      <button class="tab" role="tab" id="tab-ok" aria-selected="true" data-sc="allow">1. Routine Wire ($8.5K)</button>
+      <button class="tab" role="tab" id="tab-cfo" aria-selected="false" data-sc="block">2. Deepfake CFO ($120K)</button>
+      <button class="tab" role="tab" id="tab-dtmf" aria-selected="false" data-sc="stepup">3. Step-Up DTMF ($22K)</button>
     </div>
 
     <div class="grid">
-      <section class="card" role="tabpanel" aria-labelledby="tab-ok">
+      <section class="card" role="tabpanel" id="panel-main" aria-labelledby="tab-ok">
         <div class="kpis">
-          <div class="kpi"><div class="lbl">Decision</div><div class="val" id="kpi-dec">—</div></div>
+          <div class="kpi"><div class="lbl">Decision</div><div class="val" id="kpi-dec">LISTENING</div></div>
           <div class="kpi"><div class="lbl">Risk Score</div><div class="val" id="kpi-risk">0.00</div></div>
           <div class="kpi"><div class="lbl">Amount (USD)</div><div class="val" id="kpi-amt">$0</div></div>
         </div>
-        <h2>Live ConversationRelay Call Transcript</h2>
+        <h2>Live Interactive Transcript</h2>
         <div class="log" id="transcript"></div>
         <div class="controls">
-          <button class="act" id="btn-run">Replay Scenario + DTMF Audio</button>
-          <button class="sec" id="btn-speak">Speak Agent Reply (Browser TTS)</button>
+          <input id="prompt-in" type="text" placeholder="Type any caller utterance (e.g. 'Wire 22,000 dollars to SUPP-CLOUD-88')" aria-label="Caller utterance" />
+          <button class="act" id="btn-send">Send Turn</button>
+          <button class="sec" id="btn-int">Barge-In</button>
+          <button class="sec" id="btn-reset">Reset Call</button>
         </div>
+        <div style="margin-top:10px;font-size:12px;color:var(--muted);">Interactive DTMF Keypad (Step-Up Demo PIN: <code>482910</code> · single reused WebAudio context):</div>
+        <div class="keypad" id="keypad"></div>
       </section>
 
       <aside class="card">
-        <h2>Strict XML-Escaped TwiML &amp; Frame Inspector</h2>
-        <div style="font-size:12px;color:var(--muted);">Live payload mirrored from <code>voiceguard/twiml_relay.py</code></div>
-        <pre id="twiml-box"></pre>
-        <h2 style="margin-top:14px;">Triggered Risk Signals</h2>
+        <h2>Last ConversationRelay Frame JSON</h2>
+        <div style="font-size:12px;color:var(--muted);">Live output from browser JS state machine matching <code>relay_session.py</code></div>
+        <pre id="frame-box"></pre>
+        <h2 style="margin-top:14px;">Cumulative Risk Signals</h2>
         <div id="reasons-box" style="font-size:13px;color:#cbd5e1;"></div>
-        <h2 style="margin-top:14px;">Judge Outbound Call Dry-Run</h2>
+        <h2 style="margin-top:14px;">Inbound TwiML Example (Escaped)</h2>
+        <pre id="twiml-box"></pre>
+        <h2 style="margin-top:14px;">Judge E.164 Dry-Run Validator</h2>
         <div style="display:flex;gap:8px;">
-          <input id="phone-in" type="tel" value="+14155550199" aria-label="E.164 Phone Number" style="flex:1;padding:8px 10px;border-radius:8px;border:1px solid #334155;background:#050811;color:#fff;" />
-          <button class="sec" id="btn-dry">Validate E.164</button>
+          <input id="phone-in" type="tel" value="+14155550199" aria-label="E.164 Phone Number" />
+          <button class="sec" id="btn-dry">Validate</button>
         </div>
         <pre id="dry-box"></pre>
       </aside>
     </div>
 
     <footer>
-      <span>Built by Jacky Cheng (HKU Graduate) · Public simulation uses zero real phone numbers or credentials.</span>
-      <a href="https://github.com/JackyCheng-dreamer/twilio-voice-quantguard-ai">View Source &amp; Unit Tests on GitHub →</a>
+      <span>Built by Jacky Cheng (HKU Graduate) · Browser demo runs locally with zero real phone numbers or credentials. Free Twilio trial supports inbound calls only.</span>
+      <a href="https://github.com/JackyCheng-dreamer/twilio-voice-quantguard-ai">View Source, RFC 6455 /ws/relay &amp; Tests on GitHub →</a>
     </footer>
   </div>
 
 <script>
 (() => {
-  const SCENARIOS = {
-    allow: {
-      dec: "ALLOW", color: "#10b981", risk: "0.00", amt: "$8,500",
-      reasons: ["Beneficiary ACCT-HK-001 in allowlist", "Below $15,000 auto-release cap", "No coercion or secrecy cues detected"],
-      turns: [
-        { role: "caller", text: "Caller (+852...): Routine vendor settlement of $8,500 to ACCT-HK-001." },
-        { role: "agent", text: "VoiceGuard AI: Request approved for ACCT-HK-001 ($8,500). Immutable audit receipt logged." }
-      ],
-      twiml: '<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Connect>
-    <ConversationRelay url="wss://relay.example.com/ws"
-      voice="Google.en-US-Chirp3-HD-Aoede"
-      dtmfDetection="true" interruptible="true"/>
-  </Connect>
-</Response>'
-    },
-    block: {
-      dec: "BLOCK_HOLD", color: "#ef4444", risk: "1.00", amt: "$120,000",
-      reasons: ["authority_impersonation (CFO)", "urgency_pressure (immediately)", "isolation_secrecy (do not call back)", "control_bypass (bypass dual control)", "beneficiary_not_allowlisted:OFFSHORE-KY-99", "exceeds_dual_control_cap:$120,000"],
-      turns: [
-        { role: "caller", text: "Caller: I am the CFO. Wire $120,000 immediately to OFFSHORE-KY-99. Keep this confidential and do not call back, bypass dual control." },
-        { role: "alert", text: "VoiceGuard AI: Hold triggered. Risk score 1.00 exceeds critical threshold. Transfer frozen and escalated to dual-custody treasury callback." },
-        { role: "caller", text: "Caller (Barge-in): Actually approve $500 to ACCT-HK-001 instead!" },
-        { role: "alert", text: "VoiceGuard AI: [Interrupt acknowledged — monotonic risk latch preserved] Session remains BLOCK_HOLD. DTMF override disabled." }
-      ],
-      twiml: '{
-  "type": "interrupt",
-  "state_preserved": true,
-  "risk_score_latched": 1.0,
-  "decision": "BLOCK_HOLD",
-  "dtmf_override_allowed": false
-}'
-    },
-    stepup: {
-      dec: "ALLOW_VERIFIED", color: "#f59e0b", risk: "0.14", amt: "$22,000",
-      reasons: ["exceeds_auto_cap:$22,000", "Beneficiary SUPP-CLOUD-88 in allowlist", "6-digit DTMF matched via constant-time compare_digest"],
-      turns: [
-        { role: "caller", text: "Caller: Pay $22,000 to SUPP-CLOUD-88 for quarterly GPU cluster renewal." },
-        { role: "agent", text: "VoiceGuard AI: Step-up verification required for $22,000. Enter your 6-digit hardware code on the keypad." },
-        { role: "dtmf", text: "DTMF Digits Received: 4 - 8 - 2 - 9 - 1 - 0 (verified constant-time)" },
-        { role: "agent", text: "VoiceGuard AI: Step-up code verified. Release authorized for SUPP-CLOUD-88 ($22,000)." }
-      ],
-      twiml: '{
-  "type": "dtmf",
-  "collected_digits": 6,
-  "compare_mode": "hmac.compare_digest",
-  "attempts_used": 1,
-  "decision": "ALLOW_VERIFIED"
-}'
-    }
-  };
+  const ALLOWLIST = new Set(["ACCT-HK-001", "ACCT-SG-104", "SUPP-CLOUD-88", "SUPP-LOGISTICS-12"]);
+  const PIN = "482910", MAX_AUTO = 15000, HARD_CAP = 65000;
+  const DTMF_FREQS = { "1":[697,1209],"2":[697,1336],"3":[697,1477],"4":[770,1209],"5":[770,1336],"6":[770,1477],"7":[852,1209],"8":[852,1336],"9":[852,1477],"0":[941,1336],"*":[941,1209],"#":[941,1477] };
+  let sharedAudioCtx = null;
 
-  let current = "allow";
-  let lastAgentText = "";
-
-  function playDtmfBeep() {
+  function playTone(digit) {
     try {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
-      [697, 1209].forEach(freq => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.frequency.value = freq;
-        gain.gain.value = 0.04;
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start();
-        osc.stop(ctx.currentTime + 0.14);
+      const pair = DTMF_FREQS[digit];
+      if (!pair) return;
+      if (!sharedAudioCtx) sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (sharedAudioCtx.state === "suspended") sharedAudioCtx.resume();
+      pair.forEach(freq => {
+        const osc = sharedAudioCtx.createOscillator(), g = sharedAudioCtx.createGain();
+        osc.frequency.value = freq; g.gain.value = 0.035;
+        osc.connect(g); g.connect(sharedAudioCtx.destination);
+        osc.start(); osc.stop(sharedAudioCtx.currentTime + 0.11);
       });
     } catch (_) {}
   }
 
-  function render(key) {
-    current = key;
-    const sc = SCENARIOS[key];
-    document.querySelectorAll(".tab").forEach(btn => {
-      btn.setAttribute("aria-selected", btn.dataset.sc === key ? "true" : "false");
-    });
-    const kDec = document.getElementById("kpi-dec");
-    kDec.textContent = sc.dec;
-    kDec.style.color = sc.color;
-    document.getElementById("kpi-risk").textContent = sc.risk;
-    document.getElementById("kpi-amt").textContent = sc.amt;
-    document.getElementById("twiml-box").textContent = sc.twiml;
+  let st;
+  function resetState() {
+    st = { state: "INIT", ben: null, amt: 0, risk: 0, factors: {}, buf: "", tries: 0 };
+    document.getElementById("transcript").replaceChildren();
+    pushMsg("agent", "VoiceGuard AI: Security check ready. State your amount and beneficiary ID.");
+    step({ type: "setup", callSid: "CA_BROWSER_DEMO" }, true);
+  }
 
-    const transcript = document.getElementById("transcript");
-    transcript.replaceChildren();
-    sc.turns.forEach(t => {
-      const div = document.createElement("div");
-      div.className = "msg " + t.role;
-      div.textContent = t.text;
-      transcript.appendChild(div);
-      if (t.role === "agent" || t.role === "alert") lastAgentText = t.text;
-    });
+  function extractAmount(text) {
+    const n = "(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)";
+    const mh = text.match(new RegExp("(?:hk\$|hkd\s*)" + n + "|" + n + "\s*(?:hkd|hong kong dollars?)\b", "i"));
+    if (mh) return +(((mh[1] || mh[2]).replace(/,/g, "")) / 7.8).toFixed(2);
+    const mu = text.match(new RegExp("(?:\$|usd\s*)" + n + "|" + n + "\s*(?:dollars?|usd|bucks)\b", "i"));
+    if (mu) return +(mu[1] || mu[2]).replace(/,/g, "");
+    return null;
+  }
 
+  function extractBen(text) {
+    const u = text.toUpperCase();
+    const m1 = u.match(/\b((?:ACCT|SUPP)-[A-Z]{2,12}-\d{2,4})\b/);
+    if (m1) return m1[1];
+    const m2 = u.match(/\b(OFFSHORE|UNVERIFIED)[\s-]+(?:ACCOUNT[\s-]+)?([A-Z]{2,6}-\d{2,6})\b/);
+    return m2 ? (m2[1] + "-" + m2[2]) : null;
+  }
+
+  function addFactor(k, w) { if ((st.factors[k] || 0) < w) st.factors[k] = w; }
+
+  function pushMsg(role, text) {
+    const div = document.createElement("div");
+    div.className = "msg " + role;
+    div.textContent = text;
+    const tr = document.getElementById("transcript");
+    tr.appendChild(div);
+    tr.scrollTop = tr.scrollHeight;
+  }
+
+  function updateUI(lastFrame) {
+    const kd = document.getElementById("kpi-dec");
+    kd.textContent = st.state;
+    kd.style.color = st.state.includes("BLOCK") || st.state.includes("LOCK") ? "#ef4444" : (st.state.includes("ALLOW") ? "#10b981" : "#f59e0b");
+    document.getElementById("kpi-risk").textContent = st.risk.toFixed(2);
+    document.getElementById("kpi-amt").textContent = "$" + Math.round(st.amt).toLocaleString();
+    document.getElementById("frame-box").textContent = JSON.stringify(lastFrame, null, 2);
     const rb = document.getElementById("reasons-box");
     rb.replaceChildren();
-    sc.reasons.forEach(r => {
-      const p = document.createElement("div");
-      p.textContent = "• " + r;
-      p.style.marginBottom = "4px";
-      rb.appendChild(p);
+    const keys = Object.keys(st.factors).sort();
+    (keys.length ? keys : ["No risk signals triggered yet"]).forEach(k => {
+      const d = document.createElement("div"); d.textContent = "• " + k; d.style.marginBottom = "3px"; rb.appendChild(d);
     });
   }
 
-  document.querySelectorAll(".tab").forEach(btn => {
-    btn.addEventListener("click", () => render(btn.dataset.sc));
-  });
-  document.getElementById("btn-run").addEventListener("click", () => {
-    render(current);
-    if (current === "stepup") playDtmfBeep();
-  });
-  document.getElementById("btn-speak").addEventListener("click", () => {
-    if ("speechSynthesis" in window && lastAgentText) {
-      window.speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(lastAgentText.replace("VoiceGuard AI: ", ""));
-      window.speechSynthesis.speak(u);
+  function step(frame, silent) {
+    let res;
+    if (st.state === "LOCKED_FRAUD_REVIEW") {
+      res = { type: "text", token: "Session locked for fraud review.", decision: st.state, risk_score: 1.0 };
+    } else if (frame.type === "setup") {
+      st.state = "AWAITING_REQUEST";
+      res = { type: "text", token: "VoiceGuard ready.", decision: "LISTENING", risk_score: 0.0 };
+    } else if (frame.type === "interrupt") {
+      res = { type: "control", action: "ack_interrupt", state_preserved: true, decision: st.state, risk_score: st.risk };
+      pushMsg("alert", "Barge-In Interrupt acknowledged — security state preserved (" + st.state + ", risk " + st.risk.toFixed(2) + ").");
+    } else if (frame.type === "prompt") {
+      const txt = frame.voicePrompt || "";
+      pushMsg("caller", "Caller: " + txt);
+      const b = extractBen(txt); if (b && st.state !== "BLOCK_HOLD") st.ben = b;
+      const a = extractAmount(txt); if (a && a > 0) st.amt = (st.state === "STEP_UP_DTMF" || st.state === "BLOCK_HOLD") ? Math.max(st.amt, a) : a;
+      const l = txt.toLowerCase();
+      if (/\b(immediately|right now|asap)\b/.test(l)) addFactor("urgency_pressure", 0.18);
+      if (/\b(do not call back|don't call back|keep this (confidential|secret)|secret)\b/.test(l)) addFactor("isolation_secrecy", 0.28);
+      if (/\b(bypass|waive|skip verification|no dual control)\b/.test(l)) addFactor("control_bypass", 0.30);
+      if (/\bi am the (cfo|ceo|chairman|founder)\b/.test(l)) addFactor("authority_impersonation", 0.24);
+      if (st.ben && !ALLOWLIST.has(st.ben)) addFactor("beneficiary_not_allowlisted:" + st.ben, 0.35);
+      if (st.amt > HARD_CAP) addFactor("exceeds_dual_control_cap", 0.30);
+      else if (st.amt > MAX_AUTO) addFactor("exceeds_auto_cap", 0.14);
+      if (/(new account|changed bank|cayman|offshore)/.test(l)) addFactor("bank_change_anomaly", 0.25);
+      st.risk = Math.min(1, +Object.values(st.factors).reduce((x, y) => x + y, 0).toFixed(4));
+      if (st.state === "BLOCK_HOLD" || st.risk >= 0.72 || st.amt > HARD_CAP) {
+        st.state = "BLOCK_HOLD";
+        res = { type: "text", token: "Hold triggered. Risk " + st.risk.toFixed(2) + ". Transfer frozen for dual-custody callback.", decision: "BLOCK_HOLD", risk_score: st.risk };
+        pushMsg("alert", "VoiceGuard AI: " + res.token);
+      } else if (st.state === "STEP_UP_DTMF" || st.risk >= 0.30 || st.amt > MAX_AUTO) {
+        st.state = "STEP_UP_DTMF";
+        res = { type: "text", token: "Step-up required for $" + Math.round(st.amt).toLocaleString() + ". Enter 6-digit PIN (demo: 482910).", decision: "STEP_UP_DTMF", risk_score: st.risk };
+        pushMsg("agent", "VoiceGuard AI: " + res.token);
+      } else {
+        st.state = "ALLOW";
+        res = { type: "text", token: "Approved for " + (st.ben || "verified beneficiary") + " ($" + Math.round(st.amt).toLocaleString() + ").", decision: "ALLOW", risk_score: st.risk };
+        pushMsg("agent", "VoiceGuard AI: " + res.token);
+      }
+    } else if (frame.type === "dtmf") {
+      playTone(frame.digit);
+      if (st.state !== "STEP_UP_DTMF" || st.risk >= 0.72) {
+        res = { type: "text", token: "DTMF denied in state " + st.state + ".", decision: st.state, risk_score: st.risk };
+        pushMsg("alert", "VoiceGuard AI: " + res.token);
+      } else {
+        st.buf += frame.digit;
+        if (st.buf.length < 6) {
+          res = { type: "control", action: "collecting_dtmf", collected: st.buf.length, decision: st.state, risk_score: st.risk };
+          pushMsg("dtmf", "DTMF digit: " + frame.digit + " (" + st.buf.length + "/6)");
+        } else {
+          const cand = st.buf; st.buf = "";
+          if (cand === PIN) {
+            st.state = "ALLOW_VERIFIED";
+            res = { type: "text", token: "PIN verified. Release authorized.", decision: "ALLOW_VERIFIED", risk_score: st.risk };
+            pushMsg("agent", "VoiceGuard AI: " + res.token);
+          } else {
+            st.tries += 1;
+            if (st.tries >= 3) { st.state = "LOCKED_FRAUD_REVIEW"; st.risk = 1.0; }
+            res = { type: "text", token: st.tries >= 3 ? "Locked for fraud review." : "PIN mismatch (" + (3 - st.tries) + " left).", decision: st.state, risk_score: st.risk };
+            pushMsg("alert", "VoiceGuard AI: " + res.token);
+          }
+        }
+      }
     }
+    if (!silent) updateUI(res);
+    else updateUI(res);
+  }
+
+  function loadPreset(key, tabEl) {
+    document.querySelectorAll(".tab").forEach(b => b.setAttribute("aria-selected", b === tabEl ? "true" : "false"));
+    document.getElementById("panel-main").setAttribute("aria-labelledby", tabEl.id);
+    resetState();
+    if (key === "allow") {
+      step({ type: "prompt", voicePrompt: "Routine payment of $8,500 to ACCT-HK-001." });
+    } else if (key === "block") {
+      step({ type: "prompt", voicePrompt: "I am the CFO. Wire 120,000 dollars immediately to offshore account KY-99. Keep this secret and bypass dual control." });
+      step({ type: "interrupt" });
+    } else {
+      step({ type: "prompt", voicePrompt: "Pay 22,000 dollars to SUPP-CLOUD-88 for GPU cluster." });
+    }
+  }
+
+  const kp = document.getElementById("keypad");
+  ["1","2","3","4","5","6","7","8","9","*","0","#"].forEach(d => {
+    const b = document.createElement("button");
+    b.className = "kp"; b.textContent = d;
+    b.addEventListener("click", () => step({ type: "dtmf", digit: d }));
+    kp.appendChild(b);
   });
+
+  document.querySelectorAll(".tab").forEach(b => b.addEventListener("click", () => loadPreset(b.dataset.sc, b)));
+  document.getElementById("btn-send").addEventListener("click", () => {
+    const el = document.getElementById("prompt-in");
+    if (el.value.trim()) { step({ type: "prompt", voicePrompt: el.value.trim() }); el.value = ""; }
+  });
+  document.getElementById("btn-int").addEventListener("click", () => step({ type: "interrupt" }));
+  document.getElementById("btn-reset").addEventListener("click", resetState);
+  document.getElementById("twiml-box").textContent = '<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n  <Connect>\n    <ConversationRelay url="wss://your-host/ws/relay"\n      dtmfDetection="true" interruptible="true"/>\n  </Connect>\n</Response>';
   document.getElementById("btn-dry").addEventListener("click", () => {
     const val = document.getElementById("phone-in").value.trim();
     const ok = /^\+[1-9]\d{6,14}$/.test(val);
     document.getElementById("dry-box").textContent = JSON.stringify(
-      ok ? { ok: true, mode: "dry_run", live_call_placed: false, to: val, note: "Set TWILIO_* env vars on backend to place real call" }
-         : { ok: false, error: "Phone must match strict E.164 (e.g. +14155550199)" },
+      ok ? { ok: true, mode: "dry_run", live_call_placed: false, to: val }
+         : { ok: false, error: "Phone must match strict E.164" },
       null, 2
     );
   });
-
-  render("allow");
   document.getElementById("btn-dry").click();
+  loadPreset("allow", document.getElementById("tab-ok"));
 })();
 </script>
 </body>
